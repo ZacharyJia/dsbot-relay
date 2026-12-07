@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DS Bot Relay",
+    "description": "Publishes the Bots of this DS Bot instance to a relay, and lets them message the Bots of other instances."
+  }
+}

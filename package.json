@@ -1,0 +1,57 @@
+{
+  "name": "dsbot-relay",
+  "version": "0.1.0",
+  "description": "DS Bot plugin: publish the Bots of one DS Bot instance to a relay and message the Bots of other instances",
+  "type": "module",
+  "main": "plugin.js",
+  "exports": {
+    ".": "./plugin.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "plugin.js",
+    "src/",
+    "ui/",
+    "cordis.patch.yml",
+    "locale/*.json"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "ds-bot",
+    "relay"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dsBot": {
+    "ui": {
+      "entry": "./ui/index.js",
+      "name": "DS Bot Relay",
+      "pages": [
+        "settings"
+      ],
+      "inject": [
+        "react"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:integration": "node --test test/ds-bot-runtime.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZacharyJia/dsbot-relay.git"
+  },
+  "homepage": "https://github.com/ZacharyJia/dsbot-relay#readme",
+  "bugs": {
+    "url": "https://github.com/ZacharyJia/dsbot-relay/issues"
+  }
+}

@@ -1,0 +1,4 @@
+# The row DSH mounts. Its settings go under `config` (see the README), or in the environment.
+- insert:
+    - id: dsbot-relay
+      name: dsbot-relay

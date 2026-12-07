@@ -1,0 +1,11 @@
+# Reference checkout of DS Bot (https://github.com/Fei-Craft/DS-Bot). Local only.
+/DS-Bot/
+
+node_modules/
+
+# Local runs: the instance token rests here between runs.
+/data/
+.env
+*.log
+.DS_Store
+*.tgz

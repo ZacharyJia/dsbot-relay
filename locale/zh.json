@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DS Bot 中继",
+    "description": "把本实例的 Bot 发布到中继服务器，并与其他实例上的 Bot 互发消息。"
+  }
+}
