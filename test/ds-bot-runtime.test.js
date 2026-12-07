@@ -377,3 +377,62 @@ test('the app finds the settings page in the installed package, as a bundle\'s d
     assert.deepEqual(found.plugins, [], JSON.stringify(bundle))
   }
 })
+
+test('a relay message with a file reaches its Bot through DS Bot\'s own attachment path', { skip }, async (t) => {
+  const { root, rt, relay, prompts } = await startRuntime(t, relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN }))
+  const instance = await waitFor(() => published(relay), { label: 'the instance did not publish its Bots' })
+  // The file store DS Bot's chat uses: it takes the bytes and mints a receipt the prompt cites.
+  const uploads = []
+  root.provide('fileUploads', {
+    uploadStream: async ({ sessionId, name, data }) => {
+      const chunks = []
+      for await (const chunk of data) chunks.push(chunk)
+      uploads.push({ sessionId, name, bytes: Buffer.concat(chunks) })
+      return { receiptId: `upload-${uploads.length}` }
+    },
+  })
+  const attachment = (name, mimeType, text) => ({ name, mimeType, size: Buffer.byteLength(text), data: Buffer.from(text).toString('base64') })
+  relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'bot-2',
+    text: 'The minutes are attached.',
+    from: { instanceId: 'office', instanceName: 'Office Server', botId: 'writer', botName: 'Writer' },
+    attachments: [attachment('minutes.txt', 'text/plain', 'agenda')],
+  })
+  await waitFor(() => prompts.length === 1, { label: 'the message was not delivered to the Bot' })
+  const [prompt] = prompts
+  assert.equal(prompt.sessionId, rt.chatOf('bot-2'))
+  assert.ok(prompt.content[0].text.includes('Attachments: minutes.txt (text/plain, 6 B).'))
+  assert.deepEqual(prompt.content.slice(1), [{ type: 'file', receiptId: 'upload-1' }])
+  assert.equal(uploads.length, 1)
+  assert.equal(uploads[0].sessionId, rt.chatOf('bot-2'))
+  assert.equal(uploads[0].name, 'minutes.txt')
+  assert.equal(uploads[0].bytes.toString(), 'agenda')
+  await waitFor(() => relay.pending(instance.id).length === 0)
+})
+
+test('send_remote_message carries a file from the Bot\'s own folder to the relay', { skip }, async (t) => {
+  const { root, rt, relay, chief, tool } = await startRuntime(t, relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN }))
+  await waitFor(() => published(relay), { label: 'the instance did not publish its Bots' })
+  relay.addInstance({ id: 'office', name: 'Office Server', bots: [{ id: 'writer', name: 'Writer', description: 'Writes' }] })
+  // Reading the directory is what puts the other instance's Bot in reach.
+  await tool(TOOL_NAMES.list).execute({ refresh: true }, { agent: chief })
+
+  // The folder DS Bot gives this Bot to work in, as DSH's working directory of the session.
+  const folder = mkdtempSync(join(rt.home, 'workspace-'))
+  root.provide('workingDirectory', { get: () => folder })
+  writeFileSync(join(folder, 'summary.md'), '# done\n')
+  const sent = await tool(TOOL_NAMES.send).execute({ to: 'writer', text: 'Here is the summary.', attachments: ['summary.md'] }, { agent: chief })
+  assert.match(sent, /^Sent to Writer on "Office Server", with 1 file \(7 B\)\. /)
+  const [message] = relay.pending('office')
+  assert.equal(message.text, 'Here is the summary.')
+  assert.equal(message.attachments.length, 1)
+  assert.equal(message.attachments[0].name, 'summary.md')
+  assert.equal(message.attachments[0].mimeType, 'text/markdown')
+  assert.equal(message.attachments[0].size, 7)
+  assert.equal(Buffer.from(message.attachments[0].data, 'base64').toString(), '# done\n')
+  // A file outside the Bot's own folder is not quietly sent.
+  const outside = join(rt.home, 'outside.txt')
+  writeFileSync(outside, 'no')
+  assert.match(await tool(TOOL_NAMES.send).execute({ to: 'writer', text: 'x', attachments: [outside] }, { agent: chief }), /^Not sent: ".*outside\.txt" is outside this Bot's working folder/)
+})

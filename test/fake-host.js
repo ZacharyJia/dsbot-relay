@@ -29,7 +29,7 @@ export function homeFor(t) {
  * `api` adds the channel the standalone app serves its API on, which the settings page's
  * route goes through; `register` may be replaced to make that channel misbehave.
  */
-export function fakeHost(home, { bots = BOTS, readOnly, api = false, register } = {}) {
+export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, folder } = {}) {
   const tools = new Map()
   const disposers = []
   const saved = new Set()
@@ -47,6 +47,8 @@ export function fakeHost(home, { bots = BOTS, readOnly, api = false, register } 
     selfOf: sessionId => Object.values(rt.state.bots).find(bot => bot.sessionId === sessionId)?.id,
     chatOwners: new Map(),
     statusOf: () => 'idle',
+    // The folder a Bot works in; files it sends with a message are resolved against it.
+    sessionFolder: () => folder,
     onSaved: (listener) => { saved.add(listener); return () => saved.delete(listener) },
     sendUser: async (request) => {
       if (closed) throw new Error('that chat cannot be written to')

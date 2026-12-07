@@ -139,7 +139,15 @@ export async function startFakeRelay({ adminToken = TEST_ADMIN_TOKEN, leaseMs = 
       const holder = [...instances.values()].find(other => other.bots.some(bot => bot.id === message?.toBotId))
       if (holder === undefined) return refused(404, `No instance has published a bot with id ${message?.toBotId}.`)
       if (typeof message?.text !== 'string' || message.text === '') return refused(400, 'message.text is required.')
-      enqueue(holder.id, { id: message.id, from: { instanceId: instance.id, instanceName: instance.name, botId: sendingBot.id, botName: sendingBot.name }, toBotId: message.toBotId, text: message.text, sentAt: message.sentAt })
+      // Files ride with the message, as the real relay stores them (D36); an old relay would drop the field.
+      enqueue(holder.id, {
+        id: message.id,
+        from: { instanceId: instance.id, instanceName: instance.name, botId: sendingBot.id, botName: sendingBot.name },
+        toBotId: message.toBotId,
+        text: message.text,
+        ...(Array.isArray(message.attachments) ? { attachments: message.attachments } : {}),
+        sentAt: message.sentAt,
+      })
       return { status: 202, body: { status: 'queued', targetInstanceId: holder.id, targetOnline: holder.online } }
     }
     if (method === 'POST' && pathname === '/v1/ack') {
@@ -203,8 +211,8 @@ export async function startFakeRelay({ adminToken = TEST_ADMIN_TOKEN, leaseMs = 
       changed()
     },
     /** A message for one of the tested instance's Bots, as another instance would send it. */
-    offer({ toInstanceId, toBotId, text = 'hello', from = { instanceId: 'other', instanceName: 'Other', botId: 'x1', botName: 'X' }, id = randomUUID() }) {
-      const message = { id, from, toBotId, text, sentAt: Date.now() }
+    offer({ toInstanceId, toBotId, text = 'hello', from = { instanceId: 'other', instanceName: 'Other', botId: 'x1', botName: 'X' }, id = randomUUID(), attachments }) {
+      const message = { id, from, toBotId, text, ...(attachments === undefined ? {} : { attachments }), sentAt: Date.now() }
       enqueue(toInstanceId, message)
       return message
     },

@@ -1,4 +1,5 @@
 // The two tools this plugin gives every Bot, and the text a relay message arrives as.
+import { AttachmentRefused, readAttachments, sizeLabel } from './attachments.js'
 import { RelayApiError, explainError } from './client.js'
 import { RELAY_MAX_MESSAGE_CHARS } from './protocol.js'
 
@@ -30,12 +31,17 @@ export function callerOf(rt, exec) {
 /** What a message from another instance is delivered to a Bot as. The header names the sender, so the Bot knows who it is answering. */
 export function renderInbound(message) {
   const { from } = message
-  return [
+  const lines = [
     INBOUND_MARKER,
     `From: ${from.botName} (bot ${from.botId}) on ${from.instanceName} (instance ${from.instanceId}).`,
-    '',
-    message.text,
-  ].join('\n')
+  ]
+  // The files are attached to the prompt too; naming them here says what arrived, in words a Bot reads first.
+  if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+    lines.push(`Attachments: ${message.attachments.map(file => `${file.name} (${file.mimeType}, ${sizeLabel(file.size)})`).join(', ')}.`)
+  }
+  // A message may carry files alone, with nothing written.
+  if (message.text !== '') lines.push('', message.text)
+  return lines.join('\n')
 }
 
 /**
@@ -86,9 +92,10 @@ export function formatDirectory(directory, { self, statusOf }) {
 /**
  * `link` and `config` are getters, because the link is made and unmade, and the relay
  * configured, while the tools stay. `caller` names the Bot that calls. `statusOf` says what a
- * local Bot is doing.
+ * local Bot is doing. `folderOf` is the calling Bot's working folder, which files it sends
+ * are resolved against.
  */
-export function createTools({ defineTool, link, config, caller, statusOf }) {
+export function createTools({ defineTool, link, config, caller, statusOf, folderOf = () => undefined }) {
   const listRemoteBots = defineTool({
     name: TOOL_NAMES.list,
     description: 'List the Bots of every DS Bot instance connected to the relay, with the instance each is on and whether that instance is online. Send to one of them with send_remote_message.',
@@ -112,14 +119,22 @@ export function createTools({ defineTool, link, config, caller, statusOf }) {
 
   const sendRemoteMessage = defineTool({
     name: TOOL_NAMES.send,
-    description: 'Send a message to a Bot on another DS Bot instance through the relay. The relay holds the message until that instance is online. Find the Bot with list_remote_bots. It is asynchronous: a reply, if one comes, arrives in your chat as a remote message.',
+    description: 'Send a message to a Bot on another DS Bot instance through the relay. The relay holds the message until that instance is online. Find the Bot with list_remote_bots. Files can ride with it. It is asynchronous: a reply, if one comes, arrives in your chat as a remote message.',
     parameters: {
       to: { type: 'string', required: true, description: 'The recipient: its bot id from list_remote_bots, or its exact name' },
-      text: { type: 'string', required: true, description: 'The message, in full' },
+      text: { type: 'string', required: true, description: 'The message, in full; it goes with the files when any are attached' },
+      attachments: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Paths of files to send with the message, relative to your working folder or full paths inside it. At most 4, 8 MB each, 32 MB together. Copy a file into your working folder first if it is elsewhere',
+      },
     },
     async execute(args, exec) {
       const text = String(args?.text ?? '').trim()
-      if (text === '') return 'Not sent: the message is empty.'
+      const paths = Array.isArray(args?.attachments) ? args.attachments : []
+      // The relay takes every message with words: a file goes with a line, never alone.
+      if (text === '') return 'Not sent: the message is empty. Write a line to go with it.'
+
       if (text.length > RELAY_MAX_MESSAGE_CHARS) {
         return `Not sent: the message has ${text.length} characters, and the relay takes at most ${RELAY_MAX_MESSAGE_CHARS}. Send it in parts.`
       }
@@ -135,12 +150,28 @@ export function createTools({ defineTool, link, config, caller, statusOf }) {
       }
       const found = resolveRecipient(instances, args?.to, { self: relay.instanceId })
       if (found.error !== undefined) return `Not sent: ${found.error}`
+      // The files are read only once the recipient is known, so a wrong name reads nothing.
+      let attachments
       try {
-        const result = await relay.send({ toBotId: found.bot.id, text, from: { botId: sender.id, botName: sender.name } })
+        attachments = readAttachments(paths, { folder: folderOf(exec) })
+      } catch (error) {
+        if (error instanceof AttachmentRefused) return `Not sent: ${sentence(error.message)}`
+        throw error
+      }
+      try {
+        const result = await relay.send({
+          toBotId: found.bot.id,
+          text,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          from: { botId: sender.id, botName: sender.name },
+        })
         const when = result?.targetOnline === true
           ? 'That instance is online, so the Bot should pick it up shortly.'
           : 'That instance is offline: the relay keeps the message until it reconnects.'
-        return `Sent to ${found.bot.name} on "${found.instance.name}". ${when}`
+        const carried = attachments.length === 0
+          ? ''
+          : `, with ${attachments.length} file${attachments.length === 1 ? '' : 's'} (${sizeLabel(attachments.reduce((total, file) => total + file.size, 0))})`
+        return `Sent to ${found.bot.name} on "${found.instance.name}"${carried}. ${when}`
       } catch (error) {
         if (error instanceof RelayApiError && error.status === 429) {
           return `Not sent: the relay limits how fast this instance sends. Try again in about ${error.retryAfter ?? 60} seconds.`

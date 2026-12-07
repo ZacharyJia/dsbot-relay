@@ -345,3 +345,99 @@ test('a channel that will not take the route is no reason for the plugin to fail
   assert.ok(fake.warnings.some(line => /settings page is not available here/.test(line)))
   await fake.dispose()
 })
+
+// ---- files that ride with a message ---------------------------------------------------------
+
+const attachment = (name, mimeType, bytes) => ({ name, mimeType, size: bytes.length, data: Buffer.from(bytes).toString('base64') })
+
+test('a relay message with files arrives with them attached to its Bot\'s chat', async (t) => {
+  const { relay, instance, prompts } = await mounted(t)
+  relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'scout',
+    text: 'Both are ready.',
+    from: { instanceId: 'office', instanceName: 'Office Server', botId: 'writer', botName: 'Writer' },
+    attachments: [
+      attachment('note.txt', 'text/plain', 'hello'),
+      attachment('photo.png', 'image/png', Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+    ],
+  })
+  await waitFor(() => prompts.length === 1)
+  const [prompt] = prompts
+  assert.equal(prompt.sessionId, 'scout')
+  assert.equal(prompt.requestId.startsWith('relay:'), true)
+  // The words name the files, so a Bot that reads the text first knows what came with it.
+  assert.equal(prompt.content[0].type, 'text')
+  assert.ok(prompt.content[0].text.includes('Attachments: note.txt (text/plain, 5 B), photo.png (image/png, 4 B).'))
+  assert.ok(prompt.content[0].text.endsWith('\n\nBoth are ready.'))
+  // The photo stays a photo; the other file is stored the way the chat stores an attachment.
+  assert.deepEqual(prompt.content[1], { type: 'image', mediaType: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'), name: 'photo.png' })
+  assert.deepEqual(prompt.files.map(file => ({ name: file.name, bytes: file.bytes.toString() })), [{ name: 'note.txt', bytes: 'hello' }])
+  await waitFor(() => relay.pending(instance.id).length === 0)
+})
+
+test('a file-only message has no empty text under its header', async (t) => {
+  const { relay, instance, prompts } = await mounted(t)
+  relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'scout',
+    text: '',
+    attachments: [attachment('note.txt', 'text/plain', 'hello')],
+  })
+  await waitFor(() => prompts.length === 1)
+  const text = prompts[0].content[0].text
+  assert.match(text, /From: X \(bot x1\) on Other \(instance other\)\.\nAttachments: note\.txt \(text\/plain, 5 B\)\.$/)
+  assert.equal(prompts[0].files.length, 1)
+  await waitFor(() => relay.pending(instance.id).length === 0)
+})
+
+test('a host that will not take a photo inline still receives it, as a file', async (t) => {
+  const fake = await mounted(t)
+  const { relay, instance, prompts } = fake
+  const original = fake.rt.sendUser
+  fake.rt.sendUser = async (request) => {
+    if (request.content.some(part => part.type === 'image')) throw new Error('this host takes no inline images')
+    return original(request)
+  }
+  relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'scout',
+    text: 'Look.',
+    attachments: [attachment('photo.png', 'image/png', Buffer.from([1, 2, 3]))],
+  })
+  await waitFor(() => prompts.length === 1)
+  assert.deepEqual(prompts[0].content, [prompts[0].content[0]])
+  assert.equal(prompts[0].content[0].type, 'text')
+  assert.deepEqual(prompts[0].files.map(file => ({ name: file.name, bytes: [...file.bytes] })), [{ name: 'photo.png', bytes: [1, 2, 3] }])
+  await waitFor(() => relay.pending(instance.id).length === 0)
+})
+
+test('a host that cannot store files still delivers the words, and says what stayed behind', async (t) => {
+  const fake = await mounted(t)
+  const { relay, instance, prompts, warnings } = fake
+  const original = fake.rt.sendUser
+  fake.rt.sendUser = async (request) => {
+    if (Array.isArray(request.files) && request.files.length > 0) throw new Error('this host has no file store')
+    return original(request)
+  }
+  relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'scout',
+    text: 'The report is attached.',
+    attachments: [attachment('report.txt', 'text/plain', 'body')],
+  })
+  await waitFor(() => prompts.length === 1)
+  assert.equal(prompts[0].files, undefined)
+  assert.match(prompts[0].content[0].text, /^\[Remote message from another instance\]\nFrom: .*\nAttachments: report\.txt .*\n\nThe report is attached\.\n\(The files could not be stored on this instance: report\.txt\.\)$/)
+  assert.ok(warnings.some(line => /could not store the attachments/.test(line)))
+  await waitFor(() => relay.pending(instance.id).length === 0)
+})
+
+test('maxRemoteStreak 0 switches the anti-loop guard off', async (t) => {
+  const { relay, instance, prompts, userMessage } = await mounted(t, { settings: { config: { maxRemoteStreak: 0 } } })
+  // Far past the default of 12 remote turns, with no word from the user.
+  for (let turn = 0; turn < 20; turn += 1) userMessage('s-scout', `relay:${turn}`)
+  relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'still working?' })
+  await waitFor(() => prompts.length === 1, { label: 'the message was held although the guard is off' })
+  assert.match(prompts[0].content[0].text, /still working\?$/)
+})

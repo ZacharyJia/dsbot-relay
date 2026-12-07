@@ -129,8 +129,8 @@ export class RelayLink {
     return this.directoryCache
   }
 
-  /** Queues a message on the relay for the instance that holds `toBotId`. */
-  async send({ toBotId, text, from }) {
+  /** Queues a message on the relay for the instance that holds `toBotId`, with any files it carries. */
+  async send({ toBotId, text, from, attachments }) {
     const client = this.client
     if (!client || !this.verified) throw new Error('This instance is not connected to the relay.')
     // The relay refuses a sender it has not been told about, so the Bots are published first when they changed.
@@ -141,6 +141,7 @@ export class RelayLink {
       from: { instanceId: this.instanceId, instanceName: this.instanceName, ...from },
       toBotId,
       text,
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
       sentAt: this.now(),
     })
   }

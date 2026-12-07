@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { RelayApiError } from '../src/client.js'
 import { INBOUND_MARKER, TOOL_NAMES, callerOf, createTools, formatDirectory, isRelayRequestId, relayRequestId, renderInbound, resolveRecipient } from '../src/tools.js'
@@ -94,16 +97,23 @@ function stubRelay(fields = {}) {
   }
 }
 
-function toolsWith(relay, config = CONFIG) {
+function toolsWith(relay, { config = CONFIG, folder } = {}) {
   // The tools read both through getters, as they change while the tools stay.
-  return createTools({ defineTool: spec => spec, link: () => relay, config: () => config, caller: () => SENDER, statusOf: () => 'idle' })
+  return createTools({
+    defineTool: spec => spec,
+    link: () => relay,
+    config: () => config,
+    caller: () => SENDER,
+    statusOf: () => 'idle',
+    folderOf: () => folder,
+  })
 }
 
 test('the tools carry the names the plugin promises', () => {
   const { listRemoteBots, sendRemoteMessage } = toolsWith(stubRelay())
   assert.equal(listRemoteBots.name, 'list_remote_bots')
   assert.equal(sendRemoteMessage.name, 'send_remote_message')
-  assert.deepEqual(Object.keys(sendRemoteMessage.parameters), ['to', 'text'])
+  assert.deepEqual(Object.keys(sendRemoteMessage.parameters), ['to', 'text', 'attachments'])
 })
 
 test('without a relay the tools say so, in a line a Bot can pass on to the user', async () => {
@@ -112,7 +122,7 @@ test('without a relay the tools say so, in a line a Bot can pass on to the user'
   assert.match(await listRemoteBots.execute({}, {}), /not connected to a relay\. .*Settings → Relay.*DSBOT_RELAY_URL.*DSBOT_RELAY_ADMIN_TOKEN/)
   assert.match(await sendRemoteMessage.execute({ to: 'writer', text: 'hi' }, {}), /^Not sent: .*not connected to a relay/)
   // Why it cannot connect, when the configuration says.
-  const broken = toolsWith(undefined, { url: undefined, problem: 'The relay address must start with http:// or https://' })
+  const broken = toolsWith(undefined, { config: { url: undefined, problem: 'The relay address must start with http:// or https://' } })
   assert.equal(await broken.listRemoteBots.execute({}, {}), 'The relay address must start with http:// or https://')
 })
 
@@ -154,11 +164,54 @@ test('send_remote_message queues the message for the recipient the directory nam
   assert.match(await sendRemoteMessage.execute({ to: 'writer', text: 'again' }, {}), /That instance is offline: the relay keeps the message until it reconnects\./)
 })
 
+test('send_remote_message carries files from the Bot\'s working folder', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'dsbot-relay-tool-files-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  writeFileSync(join(folder, 'note.txt'), 'hello')
+  writeFileSync(join(folder, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  const sent = []
+  const relay = stubRelay({ send: async (message) => { sent.push(message); return { status: 'queued', targetInstanceId: 'office', targetOnline: true } } })
+  const { sendRemoteMessage } = toolsWith(relay, { folder })
+
+  const answer = await sendRemoteMessage.execute({ to: 'writer', text: 'Two files for you.', attachments: ['note.txt', join(folder, 'photo.png')] }, {})
+  assert.equal(answer, 'Sent to Writer on "Office Server", with 2 files (9 B). That instance is online, so the Bot should pick it up shortly.')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].text, 'Two files for you.')
+  assert.deepEqual(sent[0].attachments.map(file => ({ name: file.name, mimeType: file.mimeType, size: file.size })), [
+    { name: 'note.txt', mimeType: 'text/plain', size: 5 },
+    { name: 'photo.png', mimeType: 'image/png', size: 4 },
+  ])
+  assert.equal(Buffer.from(sent[0].attachments[0].data, 'base64').toString(), 'hello')
+
+  // A file with no line of text: the relay takes no such message, and the tool says so first.
+  assert.equal(await sendRemoteMessage.execute({ to: 'writer', attachments: ['note.txt'] }, {}), 'Not sent: the message is empty. Write a line to go with it.')
+  assert.equal(sent.length, 1)
+})
+
+test('a file outside the working folder is refused before anything is sent', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'dsbot-relay-tool-files-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  writeFileSync(join(folder, 'note.txt'), 'hello')
+  const outer = mkdtempSync(join(tmpdir(), 'dsbot-relay-tool-outer-'))
+  t.after(() => rmSync(outer, { recursive: true, force: true }))
+  writeFileSync(join(outer, 'secret.txt'), 'secret')
+  let sent = 0
+  const { sendRemoteMessage } = toolsWith(stubRelay({ send: async () => { sent++ } }), { folder })
+
+  assert.match(await sendRemoteMessage.execute({ to: 'writer', text: 'hi', attachments: ['../secret.txt'] }, {}), /^Not sent: "..\/secret.txt" does not exist\.$/)
+  assert.match(
+    await sendRemoteMessage.execute({ to: 'writer', text: 'hi', attachments: [join(outer, 'secret.txt')] }, {}),
+    /^Not sent: ".*secret\.txt" is outside this Bot's working folder \(.*\); copy it into the folder first\.$/,
+  )
+  assert.equal(sent, 0)
+})
+
 test('send_remote_message refuses before anything leaves when the message or the recipient is not right', async () => {
   let sent = 0
   const { sendRemoteMessage } = toolsWith(stubRelay({ send: async () => { sent++ } }))
   const say = args => sendRemoteMessage.execute(args, {})
-  assert.equal(await say({ to: 'writer', text: '   ' }), 'Not sent: the message is empty.')
+  assert.equal(await say({ to: 'writer', text: '   ' }), 'Not sent: the message is empty. Write a line to go with it.')
+  assert.equal(await say({ to: 'writer', attachments: [] }), 'Not sent: the message is empty. Write a line to go with it.')
   const long = 'x'.repeat(32_001)
   assert.match(await say({ to: 'writer', text: long }), /Not sent: the message has 32001 characters, and the relay takes at most 32000\./)
   assert.match(await say({ to: 'Chief', text: 'hi' }), /Not sent: .*on this instance\. Use send_message/)

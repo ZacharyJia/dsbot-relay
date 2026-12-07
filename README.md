@@ -15,8 +15,8 @@
 - **发布**：实例连上 relay 后，把本机团队里的每一个 Bot（id、名字、角色）注册上去；Bot 增删、改名后自动同步。
 - **两个工具**（每个 Bot 都能用）：
   - `list_remote_bots`：列出 relay 上所有实例及其 Bot，标出实例在线/离线、哪些在本机。
-  - `send_remote_message`：给其他实例上的某个 Bot 发消息，按 bot id（或唯一名字）寻址。对方实例离线时，relay 会把消息留到它回来。
-- **投递**：其他实例发来的消息，进入本机对应 Bot **自己的对话**，以 `[Remote message from another instance]` 开头、注明发送方，并触发一次回合。Bot 想回复，就再调 `send_remote_message`。
+  - `send_remote_message`：给其他实例上的某个 Bot 发消息，按 bot id（或唯一名字）寻址；可以带文件。对方实例离线时，relay 会把消息留到它回来。
+- **投递**：其他实例发来的消息，进入本机对应 Bot **自己的对话**，以 `[Remote message from another instance]` 开头、注明发送方，并触发一次回合。随消息来的文件会作为附件进这个对话：图片还是图片，其他文件按聊天里用户上传文件的老路存下来。Bot 想回复，就再调 `send_remote_message`。
 
 ## 安装
 
@@ -68,13 +68,17 @@
 
 界面上填的地址和实例名称保存在同一目录的 `settings.json`（权限 0600），里面**没有任何 token**。在界面上「断开并注销」会同时清掉 `settings.json`；中继服务器确认了注销的话，`identity.json` 也一起清掉（那个 token 已经没有意义了）。
 
+### 发文件
+
+`send_remote_message` 的 `attachments` 是**路径列表**（相对发送方 Bot 的工作目录，或在其中的完整路径），最多 4 个、单个 ≤ 8 MB、合计 ≤ 32 MB；文件按扩展名带 mime，base64 编进消息一起过 relay（与 botion 的 D36 同一套线上格式）。路径在 `realpath` 之后必须仍在工作目录里，符号链接逃逸也会被拒——把文件先拷进工作目录就行。消息必须带一句话（relay 不接受只有文件的消息），这句话就是文件的说明。
+
 ## 怎么运行
 
 - **长轮询**：实例始终挂着一条 `GET /v1/poll?wait=25`，relay 有消息立刻返回。实例这边不需要公网地址，也不开入站端口。
 - **注册与鉴权**：admin token 只授权 `POST /v1/register` 这一个请求；实例自己生成一个长期 token，relay 只存它的哈希。
 - **同步 Bot**：团队每次保存后（去抖 300ms）以及每 30 秒，重新发布本机 Bot 列表。
 - **至少一次投递**：relay 把消息租给实例 30 秒，收到 ack 才算送达。本插件用消息 id 作为 prompt 的请求 id 交给 DS Bot，所以同一消息被重投不会触发第二次回合。投给 Bot 失败的消息不 ack，留给下一次；连续失败 5 次后放弃并告知 relay 丢弃。
-- **防循环**：同一个 Bot 连续被远端消息触发 12 个回合、期间用户没在它的对话里说过话，后续的远端消息就留在 relay 上等着，直到用户插话。避免两个实例上的 Bot 互相触发停不下来。
+- **防循环**：同一个 Bot 连续被远端消息触发 12 个回合、期间用户没在它的对话里说过话，后续的远端消息就留在 relay 上等着，直到用户插话（`maxRemoteStreak: 0` 可关掉）。这不是猜测出来的规则：botion 的 D9/D28 得的是同一个结论——Bot 互发是成本放大器，硬上限比提示词可靠。
 - **只读宿主**：同一个团队在另一个 DS Bot 窗口里打开时，本窗口不连 relay，消息留给可以操作团队的那个。
 - **停止**：插件卸载时调用 `POST /v1/me/pause`，其他实例立刻看到它离线。
 
@@ -95,11 +99,13 @@
 | `POST` | `/v1/ack` | 确认送达 |
 | `POST` / `DELETE` | `/v1/me/pause`、`/v1/me` | 下线 / 注销 |
 
-在目录里，本插件上报的实例版本形如 `dsbot-relay/0.1.0`。
+在目录里，本插件上报的实例版本形如 `dsbot-relay/0.2.0`。
+
+消息可以带 `attachments`：`[{ name, mimeType, size, data }]`，`data` 是标准 base64。老 relay 会原样丢掉不认识的字段，于是文件静默降级为纯文本，文字照常到达。
 
 ## 还没有的
 
-- 附件、`expectReply` 回执：消息只传文本。
+- `expectReply` 回执：同伴消息没有「等回复」的语义，回复就是再发一条消息。
 - 远程操作台（Botion 的 D39/D44 帧）：收到会被忽略，实例也不会开放被远程操作。
 - 设置页只在独立 DS Bot App 里有；DSH Web / DSH Desktop 用环境变量或 `config`。
 - 每个实例只连一个 relay。
@@ -135,6 +141,7 @@ src/relay-link.js    连接循环：身份与注册、发布 Bot、长轮询、a
 src/client.js        relay 的 HTTP 客户端
 src/protocol.js      线协议：路径、上限、数据校验
 src/config.js        配置解析（界面设置 + 插件 config + 环境变量）
+src/attachments.js   附件：路径校验、mime、base64、大小上限
 src/settings.js      界面上填的地址和实例名称（不含 token）
 src/identity.js      实例 token 的存取
 src/controller.js    设置页的后端：连接/断开/目录/删除实例，admin token 只用一次

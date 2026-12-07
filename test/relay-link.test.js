@@ -394,3 +394,18 @@ test('a relay that keeps refusing a new connection is waited for, not hammered',
   await stop(link)
 })
 
+
+test('a message carries files through the relay in the wire shape', async (t) => {
+  const { relay, link } = await running(t)
+  relay.addInstance({ id: 'office', name: 'Office Server', bots: [{ id: 'writer', name: 'Writer', description: 'Writes' }] })
+  await link.readDirectory(true)
+  const attachment = { name: 'note.txt', mimeType: 'text/plain', size: 5, data: Buffer.from('hello').toString('base64') }
+  await link.send({ toBotId: 'writer', text: 'Here.', from: { botId: 'b1', botName: 'Chief' }, attachments: [attachment] })
+  const [message] = relay.pending('office')
+  assert.equal(message.text, 'Here.')
+  assert.deepEqual(message.attachments, [attachment])
+  // Without files, the field is absent, as it is for an instance from before files.
+  await link.send({ toBotId: 'writer', text: 'No files.', from: { botId: 'b1', botName: 'Chief' } })
+  assert.equal('attachments' in relay.pending('office')[1], false)
+  await stop(link)
+})

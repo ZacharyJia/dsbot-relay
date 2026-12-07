@@ -85,7 +85,9 @@ test('an instance id the relay would refuse is reported, and the streak limit ca
   assert.match(resolveConfig({ instanceId: 'x'.repeat(129) }, {}).problem, /at most 128/)
   assert.equal(resolveConfig({}, {}).maxRemoteStreak, DEFAULT_MAX_REMOTE_STREAK)
   assert.equal(resolveConfig({ maxRemoteStreak: 3 }, {}).maxRemoteStreak, 3)
-  for (const wrong of [0, -1, 2.5, '4', null]) {
+  // 0 switches the guard off; anything that is not a whole number keeps the default.
+  assert.equal(resolveConfig({ maxRemoteStreak: 0 }, {}).maxRemoteStreak, 0)
+  for (const wrong of [-1, 2.5, '4', null]) {
     assert.equal(resolveConfig({ maxRemoteStreak: wrong }, {}).maxRemoteStreak, DEFAULT_MAX_REMOTE_STREAK, String(wrong))
   }
 })

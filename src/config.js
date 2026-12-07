@@ -11,7 +11,10 @@ export const ENV = Object.freeze({
   disabled: 'DSBOT_RELAY_DISABLED',
 })
 
-/** Turns in a row that remote messages may start in one Bot's chat before the user has written there. */
+/**
+ * Turns in a row that remote messages may start in one Bot's chat before the user has written
+ * there. 0 switches the guard off, for a team meant to keep working without a person.
+ */
 export const DEFAULT_MAX_REMOTE_STREAK = 12
 
 /**
@@ -59,7 +62,7 @@ export function resolveConfig(config = {}, env = process.env) {
     token: text(pick('token', ENV.token)),
     instanceId: givenId,
     instanceName: text(pick('instanceName', ENV.instanceName))?.replace(/[\t\r\n\v\f]+/g, ' ').trim().slice(0, INSTANCE_NAME_MAX) || hostname(),
-    maxRemoteStreak: positiveInteger(config.maxRemoteStreak) ?? DEFAULT_MAX_REMOTE_STREAK,
+    maxRemoteStreak: nonNegativeInteger(config.maxRemoteStreak) ?? DEFAULT_MAX_REMOTE_STREAK,
   }
 }
 
@@ -67,6 +70,6 @@ function text(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
-function positiveInteger(value) {
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined
+function nonNegativeInteger(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }

@@ -1,6 +1,8 @@
 // What DS Bot mounts: the two tools, the connection that publishes the team and brings
 // remote messages in, and the route the relay settings page talks to.
 import { join } from 'node:path'
+import { decodeAttachment } from './attachments.js'
+import { explainError } from './client.js'
 import { createRelayController } from './controller.js'
 import { fileIdentity } from './identity.js'
 import { RelayLink } from './relay-link.js'
@@ -76,6 +78,49 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     streak.set(botId, remote ? (streak.get(botId) ?? 0) + 1 : 0)
   }
 
+  /**
+   * Hands one message to its Bot. Files travel as the platform's own attachment parts — an
+   * image stays an image, anything else is stored as a file, as if the user had attached it —
+   * and if this host will not take them, the message still arrives and says what did not.
+   */
+  async function deliver(bot, message) {
+    const text = renderInbound(message)
+    const images = []
+    const files = []
+    for (const attachment of message.attachments ?? []) {
+      const decoded = decodeAttachment(attachment)
+      if (decoded === undefined) continue
+      if (decoded.mimeType.startsWith('image/')) {
+        images.push({ type: 'image', mediaType: decoded.mimeType, data: decoded.bytes.toString('base64'), name: decoded.name })
+      } else {
+        files.push({ name: decoded.name, bytes: decoded.bytes })
+      }
+    }
+    const send = (content, extra = {}) => rt.sendUser({
+      sessionId: bot.id,
+      content,
+      ...extra,
+      requestId: relayRequestId(message.id),
+      mode: 'queue',
+    })
+    const textPart = { type: 'text', text }
+    if (images.length === 0 && files.length === 0) return send([textPart])
+    try {
+      return await send([textPart, ...images], files.length > 0 ? { files } : {})
+    } catch (error) {
+      // The host may not take the photos inline, or may have no file store at all. Try them as
+      // plain files, and failing that, deliver the words with a line naming what stayed behind.
+      const asFiles = [...images.map(image => ({ name: image.name, bytes: Buffer.from(image.data, 'base64') })), ...files]
+      try {
+        return await send([textPart], { files: asFiles })
+      } catch {
+        const names = (message.attachments ?? []).map(file => file.name).join(', ')
+        logger.warn(`could not store the attachments of relay message ${message.id} (${explainError(error)}); delivering the text without them`)
+        return send([{ type: 'text', text: `${text}\n(The files could not be stored on this instance: ${names}.)` }])
+      }
+    }
+  }
+
   /** A message the relay holds for one of this instance's Bots: it goes into the Bot's own chat as a prompt. */
   async function handleInbound(message) {
     const bot = rt?.botOf?.(message.toBotId)
@@ -86,9 +131,11 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     }
     // This host only shows the team right now. The message is left for the host that may act, and the relay offers it again.
     if (!mayRun()) return false
-    // Two Bots on two instances can keep each other going without end. After a streak of remote turns, the rest waits for the user.
+    // Two Bots on two instances can keep each other going without end: each answer is a turn
+    // that may send another. botion reached the same conclusion (D9/D28) — a hard stop is more
+    // reliable than asking nicely — and 0 turns the guard off for a team meant to run alone.
     const maxRemoteStreak = controller.config.maxRemoteStreak
-    if ((streak.get(bot.id) ?? 0) >= maxRemoteStreak) {
+    if (maxRemoteStreak > 0 && (streak.get(bot.id) ?? 0) >= maxRemoteStreak) {
       if (!parked.has(bot.id)) {
         parked.add(bot.id)
         logger.warn(`"${bot.name}" got ${maxRemoteStreak} remote messages in a row without the user writing in its chat. Later ones wait until the user does.`)
@@ -102,12 +149,7 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
       return true
     }
     attempts.set(message.id, tries)
-    await rt.sendUser({
-      sessionId: bot.id,
-      content: [{ type: 'text', text: renderInbound(message) }],
-      requestId: relayRequestId(message.id),
-      mode: 'queue',
-    })
+    await deliver(bot, message)
     attempts.delete(message.id)
     return true
   }
@@ -158,6 +200,14 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     statusOf: (botId) => {
       try {
         return rt?.statusOf?.(botId)
+      } catch {
+        return undefined
+      }
+    },
+    // Files a Bot sends are resolved against its own working folder.
+    folderOf: (exec) => {
+      try {
+        return rt?.sessionFolder?.(exec?.agent?.session ?? exec?.agent)
       } catch {
         return undefined
       }
