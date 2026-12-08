@@ -8,7 +8,8 @@ import { fileIdentity } from './identity.js'
 import { RelayLink } from './relay-link.js'
 import { RELAY_ROUTE, relayRoute } from './route.js'
 import { fileSettings } from './settings.js'
-import { TOOL_NAMES, callerOf, createTools, isRelayRequestId, relayRequestId, renderInbound } from './tools.js'
+import { createStreakGuard } from './streak-guard.js'
+import { TOOL_NAMES, callerOf, createTools, relayRequestId, renderInbound } from './tools.js'
 import { VERSION } from './version.js'
 
 export const PLUGIN_ID = 'dsbot-relay'
@@ -53,9 +54,6 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
   const dataDir = host.pluginDataDir()
   // A host that only shows the team must not take the team's messages. Should it become one later, the link lets go by itself.
   const mayRun = () => rt?.readOnly?.() === undefined
-  // Turns in a row that remote messages started in each Bot's own chat, since the user last wrote there.
-  const streak = new Map()
-  const parked = new Set()
   const attempts = new Map()
   let prompted = false
 
@@ -65,17 +63,6 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     return Object.values(rt?.state?.bots ?? {})
       .filter(bot => typeof bot?.id === 'string' && bot.id !== '')
       .map(bot => ({ id: bot.id, name: String(bot.name ?? bot.id), description: String(bot.role ?? '').slice(0, 500) }))
-  }
-
-  /** Counts the turns remote messages start in each Bot's own chat, and starts over whenever the user writes there. */
-  function notePrompt(session, event) {
-    if (event?.type !== 'user/message') return
-    const botId = rt?.chatOwners?.get?.(session?.id)
-    if (botId === undefined) return
-    const data = event.data ?? {}
-    const remote = isRelayRequestId(data.id) || isRelayRequestId(data.message?.id) || isRelayRequestId(data.source?.rpcId)
-    if (!remote) parked.delete(botId)
-    streak.set(botId, remote ? (streak.get(botId) ?? 0) + 1 : 0)
   }
 
   /**
@@ -121,27 +108,8 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     }
   }
 
-  /** A message the relay holds for one of this instance's Bots: it goes into the Bot's own chat as a prompt. */
-  async function handleInbound(message) {
-    const bot = rt?.botOf?.(message.toBotId)
-    // For a Bot that no longer exists. Taking it lets the relay drop it.
-    if (bot === undefined) {
-      logger.warn(`dropping relay message ${message.id}: no Bot has the id ${message.toBotId}`)
-      return true
-    }
-    // This host only shows the team right now. The message is left for the host that may act, and the relay offers it again.
-    if (!mayRun()) return false
-    // Two Bots on two instances can keep each other going without end: each answer is a turn
-    // that may send another, and a hard stop is more reliable than asking nicely in a prompt.
-    // 0 turns the guard off, for a team meant to run alone.
-    const maxRemoteStreak = controller.config.maxRemoteStreak
-    if (maxRemoteStreak > 0 && (streak.get(bot.id) ?? 0) >= maxRemoteStreak) {
-      if (!parked.has(bot.id)) {
-        parked.add(bot.id)
-        logger.warn(`"${bot.name}" got ${maxRemoteStreak} remote messages in a row without the user writing in its chat. Later ones wait until the user does.`)
-      }
-      return false
-    }
+  /** Delivers one message, giving up and dropping it after `MAX_DELIVERY_ATTEMPTS` consecutive failures. */
+  async function deliverWithRetry(bot, message) {
     const tries = (attempts.get(message.id) ?? 0) + 1
     if (tries > MAX_DELIVERY_ATTEMPTS) {
       attempts.delete(message.id)
@@ -154,13 +122,67 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     return true
   }
 
-  function forgetDeleted() {
-    const alive = rt?.state?.bots ?? {}
-    for (const botId of new Set([...streak.keys(), ...parked])) {
-      if (alive[botId] === undefined) {
-        streak.delete(botId)
-        parked.delete(botId)
+  /** Delivers held messages immediately after the user approves or speaks, capped at one fresh streak budget. */
+  async function flushHeld(botId, held) {
+    if (!mayRun() || !Array.isArray(held) || held.length === 0) return
+    const limit = controller.config.maxRemoteStreak
+    const budget = limit > 0 ? limit : Infinity
+    const reserved = []
+    for (const message of held) {
+      if (reserved.length >= budget) break
+      if (typeof message?.id !== 'string' || streakGuard.isInFlight(message.id)) continue
+      streakGuard.markInFlight(message.id)
+      reserved.push(message)
+    }
+    if (reserved.length === 0) return
+    const acked = []
+    try {
+      for (const message of reserved) {
+        if (!mayRun()) break
+        const bot = rt?.botOf?.(botId)
+        if (bot === undefined) break
+        if (streakGuard.isParked(botId)) break
+        const currentLimit = controller.config.maxRemoteStreak
+        if (currentLimit > 0 && streakGuard.streakOf(botId) >= currentLimit) break
+        try {
+          if (await deliverWithRetry(bot, message)) acked.push(message.id)
+        } catch (error) {
+          logger.error(`relay message ${message.id} was not accepted: ${explainError(error)}`)
+        }
       }
+      if (acked.length > 0) {
+        await controller.link?.ack(acked).catch((error) => {
+          logger.warn(`could not acknowledge resumed relay messages: ${explainError(error)}`)
+        })
+      }
+    } finally {
+      for (const message of reserved) streakGuard.unmarkInFlight(message.id)
+    }
+  }
+
+  /** A message the relay holds for one of this instance's Bots: it goes into the Bot's own chat as a prompt. */
+  async function handleInbound(message) {
+    const bot = rt?.botOf?.(message.toBotId)
+    // For a Bot that no longer exists. Taking it lets the relay drop it.
+    if (bot === undefined) {
+      logger.warn(`dropping relay message ${message.id}: no Bot has the id ${message.toBotId}`)
+      return true
+    }
+    // This host only shows the team right now. The message is left for the host that may act, and the relay offers it again.
+    if (!mayRun()) {
+      streakGuard.clearAll()
+      return false
+    }
+    // Two Bots on two instances can keep each other going without end: each answer is a turn
+    // that may send another, and a hard stop is more reliable than asking nicely in a prompt.
+    // 0 turns the guard off, for a team meant to run alone.
+    if (!streakGuard.checkInbound(bot, message)) return false
+    if (streakGuard.isInFlight(message.id)) return false
+    streakGuard.markInFlight(message.id)
+    try {
+      return await deliverWithRetry(bot, message)
+    } finally {
+      streakGuard.unmarkInFlight(message.id)
     }
   }
 
@@ -189,6 +211,13 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
       longPollSeconds,
       onChange,
     }),
+  })
+  const streakGuard = createStreakGuard({
+    rt,
+    ctx: host.ctx,
+    logger,
+    maxRemoteStreak: () => controller.config.maxRemoteStreak,
+    onResume: flushHeld,
   })
 
   const tools = createTools({
@@ -219,19 +248,33 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
 
   const offSaved = typeof rt?.onSaved === 'function'
     ? rt.onSaved(() => {
-      forgetDeleted()
+      if (!mayRun()) streakGuard.clearAll()
+      else streakGuard.syncBots()
       controller.link?.requestSync()
     })
     : undefined
   const offEvent = typeof host.ctx?.on === 'function'
-    ? host.ctx.on('session/event', (session, event) => notePrompt(session, event))
+    ? host.ctx.on('session/event', (session, event) => streakGuard.notePrompt(session, event))
     : undefined
+  const offController = controller.onChange((which) => {
+    if (!mayRun() || controller.config.maxRemoteStreak === 0) {
+      streakGuard.clearAll()
+      return
+    }
+    if (which === controller.link && which.status.state === 'paused') {
+      streakGuard.clearAll()
+    } else if (controller.link === undefined && which.status.state === 'stopped') {
+      streakGuard.clearAll()
+    }
+  })
   const stopRoute = registerRelayRoute(host, controller, logger)
 
   controller.start()
   host.onDispose(async () => {
     offSaved?.()
     offEvent?.()
+    offController?.()
+    streakGuard.dispose()
     await stopRoute?.()
     await controller.stop()
   })

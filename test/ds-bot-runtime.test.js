@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeRelay, TEST_ADMIN_TOKEN } from './fake-relay.js'
 import { delay, waitFor } from './helpers.js'
 import { PROFILE_VERSION } from '../src/plugin.js'
+import { APPROVAL_TOOL_NAME } from '../src/streak-guard.js'
 import { INBOUND_MARKER, TOOL_NAMES } from '../src/tools.js'
 
 const DSBOT_DIR = process.env.DSBOT_DIR ?? fileURLToPath(new URL('../DS-Bot/ds-bot', import.meta.url))
@@ -56,9 +57,9 @@ function loadDsBot() {
 
 // A real DS Bot runtime on a real Cordis context, with the plugin loaded the way DSH loads
 // it. `configFor` is given the relay and says what DSH hands the plugin as its configuration.
-async function startRuntime(t, configFor = () => ({})) {
+async function startRuntime(t, configFor = () => ({}), { relayOptions, team = TEAM } = {}) {
   const dsBot = await loadDsBot()
-  const relay = await startFakeRelay()
+  const relay = await startFakeRelay(relayOptions)
   const home = mkdtempSync(join(tmpdir(), 'dsbot-relay-runtime-'))
   const root = new dsBot.Context()
   t.after(async () => {
@@ -67,7 +68,7 @@ async function startRuntime(t, configFor = () => ({})) {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const prompts = []
   const fake = dsBot.fakeContext()
   // What DSH would do with a prompt: nothing, here, beyond writing it down.
@@ -435,4 +436,211 @@ test('send_remote_message carries a file from the Bot\'s own folder to the relay
   const outside = join(rt.home, 'outside.txt')
   writeFileSync(outside, 'no')
   assert.match(await tool(TOOL_NAMES.send).execute({ to: 'writer', text: 'x', attachments: [outside] }, { agent: chief }), /^Not sent: ".*outside\.txt" is outside this Bot's working folder/)
+})
+
+// ---- maxRemoteStreak approval inside real DS Bot runtime ------------------------------------
+
+function teamWithPermission(permission) {
+  const copy = structuredClone(TEAM)
+  copy.bots['bot-2'].permission = permission
+  return copy
+}
+
+const sessionLogs = new WeakMap()
+function emitUserMessage(root, sessionId, rpcId) {
+  let byId = sessionLogs.get(root)
+  if (!byId) { byId = new Map(); sessionLogs.set(root, byId) }
+  let log = byId.get(sessionId)
+  if (!log) {
+    const events = []
+    log = {
+      events,
+      session: { id: sessionId, seq: 0, header: { id: sessionId }, snapshotEvents: () => [...events] },
+    }
+    byId.set(sessionId, log)
+  }
+  const event = {
+    seq: log.events.length,
+    time: Date.now(),
+    type: 'user/message',
+    data: { content: [{ type: 'text', text: 'turn' }], source: { kind: 'user', rpcId } },
+  }
+  log.events.push(event)
+  log.session.seq = log.events.length
+  root.emit('session/event', log.session, event)
+}
+
+test('maxRemoteStreak opens an answerable approval, inbox item, and mobile notice in all permission modes', { skip }, async (t) => {
+  for (const permission of ['workspace-write', 'danger-full-access', 'review']) {
+    const { root, rt, relay, prompts } = await startRuntime(
+      t,
+      relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN, maxRemoteStreak: 2 }),
+      { relayOptions: { leaseMs: 60_000 }, team: teamWithPermission(permission) },
+    )
+    let llmStreamCalls = 0
+    if (root.llm) {
+      const originalStream = root.llm.stream?.bind(root.llm)
+      root.llm.stream = (...args) => { llmStreamCalls += 1; return originalStream?.(...args) }
+    }
+    const instance = await waitFor(() => published(relay), { label: `instance did not publish (${permission})` })
+    const cursor = rt.noticeCursor()
+    const scoutSession = rt.chatOf('bot-2')
+
+    emitUserMessage(root, scoutSession, 'relay:turn-1')
+    emitUserMessage(root, scoutSession, 'relay:turn-2')
+    relay.offer({
+      toInstanceId: instance.id,
+      toBotId: 'bot-2',
+      text: 'Can we keep iterating?',
+      from: { instanceId: 'office', instanceName: 'Office Server', botId: 'writer', botName: 'Writer' },
+    })
+
+    const entry = await waitFor(
+      () => rt.approvalsView().find(item => item.tool === APPROVAL_TOOL_NAME && item.review?.status !== 'reviewing'),
+      { label: `approval entry did not open (${permission})` },
+    )
+    assert.equal(entry.botId, 'bot-2')
+    assert.equal(entry.sessionId, scoutSession)
+    assert.equal(entry.tool, APPROVAL_TOOL_NAME)
+    assert.equal(entry.answerable, true)
+    assert.match(entry.reason, /^"Scout" paused after 2 remote messages in a row \(latest from Writer on "Office Server"\)\./)
+    assert.match(entry.displayReason?.zh ?? '', /^“Scout”已连续收到 2 条远程消息（最新来自“Office Server”的 Writer）。/)
+    if (permission === 'review') {
+      assert.equal(entry.review?.status, 'manual')
+      assert.equal(entry.review?.reasonCode, 'evidence-incomplete')
+      assert.equal(llmStreamCalls, 0)
+    }
+
+    const inbox = rt.inboxView()
+    const inboxItem = inbox.items.find(item => item.kind === 'approval' && item.ref === entry.id)
+    assert.ok(inboxItem, `inbox approval item missing (${permission})`)
+    assert.equal(inboxItem.group, 'decide')
+    assert.equal(inboxItem.botId, 'bot-2')
+    assert.equal(inboxItem.tool, APPROVAL_TOOL_NAME)
+
+    const { notices } = await rt.mobileEndpoint('notices', { boot: cursor.boot, since: cursor.seq })
+    const notice = notices.find(item => item.kind === 'approval' && item.botId === 'bot-2')
+    assert.ok(notice, `mobile approval notice missing (${permission})`)
+    assert.equal(notice.text, APPROVAL_TOOL_NAME)
+
+    assert.equal(prompts.length, 0)
+    assert.equal(relay.pending(instance.id).length, 1)
+  }
+})
+
+test('answering allow on the streak approval clears the card and inbox and delivers the held message immediately', { skip }, async (t) => {
+  const { root, rt, relay, prompts } = await startRuntime(
+    t,
+    relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN, maxRemoteStreak: 2 }),
+    { relayOptions: { leaseMs: 60_000 }, team: teamWithPermission('danger-full-access') },
+  )
+  const instance = await waitFor(() => published(relay))
+  const scoutSession = rt.chatOf('bot-2')
+
+  emitUserMessage(root, scoutSession, 'relay:turn-1')
+  emitUserMessage(root, scoutSession, 'relay:turn-2')
+  const held = relay.offer({
+    toInstanceId: instance.id,
+    toBotId: 'bot-2',
+    text: 'Please review draft v3.',
+    from: { instanceId: 'office', instanceName: 'Office Server', botId: 'writer', botName: 'Writer' },
+  })
+
+  const entry = await waitFor(() => rt.approvalsView().find(item => item.tool === APPROVAL_TOOL_NAME))
+  assert.equal(rt.inboxView().items.some(item => item.kind === 'approval' && item.ref === entry.id), true)
+
+  const startedAt = Date.now()
+  rt.answerApproval(entry.id, 'allow')
+  assert.equal(rt.approvalsView().length, 0)
+  assert.equal(rt.inboxView().items.length, 0)
+
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0, { timeoutMs: 1_000 })
+  assert.ok(Date.now() - startedAt < 500, 'resumed message waited for relay lease')
+  assert.equal(prompts[0].sessionId, scoutSession)
+  assert.equal(prompts[0].requestId, `relay:${held.id}`)
+})
+
+test('answering reject keeps the Bot paused without reopening cards until a user message arrives', { skip }, async (t) => {
+  const { root, rt, relay, prompts } = await startRuntime(
+    t,
+    relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN, maxRemoteStreak: 2 }),
+    { relayOptions: { leaseMs: 40 } },
+  )
+  const instance = await waitFor(() => published(relay))
+  const scoutSession = rt.chatOf('bot-2')
+
+  emitUserMessage(root, scoutSession, 'relay:turn-1')
+  emitUserMessage(root, scoutSession, 'relay:turn-2')
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'bot-2', text: 'third' })
+
+  const entry = await waitFor(() => rt.approvalsView().find(item => item.tool === APPROVAL_TOOL_NAME))
+  rt.answerApproval(entry.id, 'reject')
+  assert.equal(rt.approvalsView().length, 0)
+  assert.equal(rt.inboxView().items.length, 0)
+
+  const m4 = relay.offer({ toInstanceId: instance.id, toBotId: 'bot-2', text: 'fourth' })
+  await delay(180)
+  assert.equal(rt.approvalsView().length, 0)
+  assert.equal(rt.inboxView().items.length, 0)
+  assert.equal(prompts.length, 0)
+  assert.equal(relay.pending(instance.id).length, 2)
+
+  emitUserMessage(root, scoutSession, 'user-speaks')
+  await waitFor(() => prompts.length === 2 && relay.pending(instance.id).length === 0)
+  assert.deepEqual(prompts.map(item => item.requestId), [`relay:${m3.id}`, `relay:${m4.id}`])
+})
+
+test('part rollover moves an open streak approval from the old session to the new session', { skip }, async (t) => {
+  const { root, rt, relay, prompts } = await startRuntime(
+    t,
+    relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN, maxRemoteStreak: 2 }),
+    { relayOptions: { leaseMs: 60_000 } },
+  )
+  const instance = await waitFor(() => published(relay))
+  const firstSession = rt.chatOf('bot-2')
+
+  emitUserMessage(root, firstSession, 'relay:turn-1')
+  emitUserMessage(root, firstSession, 'relay:turn-2')
+  const held = relay.offer({ toInstanceId: instance.id, toBotId: 'bot-2', text: 'after rollover' })
+
+  const first = await waitFor(() => rt.approvalsView().find(item => item.tool === APPROVAL_TOOL_NAME))
+  assert.equal(first.sessionId, firstSession)
+
+  rt.state.bots['bot-2'].sessionId = 'bot-2-part-2'
+  await rt.save()
+
+  const second = await waitFor(() => rt.approvalsView().find(item => item.tool === APPROVAL_TOOL_NAME && item.sessionId === 'bot-2-part-2'))
+  assert.notEqual(second.id, first.id)
+  assert.equal(rt.approvalsView().length, 1)
+
+  rt.answerApproval(second.id, 'allow')
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0, { timeoutMs: 1_000 })
+  assert.equal(prompts[0].sessionId, 'bot-2-part-2')
+  assert.equal(prompts[0].requestId, `relay:${held.id}`)
+})
+
+test('user speaking in the Bot chat closes the open runtime approval card and delivers held messages immediately', { skip }, async (t) => {
+  const { root, rt, relay, prompts } = await startRuntime(
+    t,
+    relay => ({ url: relay.url, adminToken: TEST_ADMIN_TOKEN, maxRemoteStreak: 2 }),
+    { relayOptions: { leaseMs: 60_000 } },
+  )
+  const instance = await waitFor(() => published(relay))
+  const scoutSession = rt.chatOf('bot-2')
+
+  emitUserMessage(root, scoutSession, 'relay:turn-1')
+  emitUserMessage(root, scoutSession, 'relay:turn-2')
+  const held = relay.offer({ toInstanceId: instance.id, toBotId: 'bot-2', text: 'waiting for user' })
+
+  await waitFor(() => rt.approvalsView().length === 1)
+  assert.equal(rt.inboxView().items.length, 1)
+
+  const startedAt = Date.now()
+  emitUserMessage(root, scoutSession, 'user-wrote-directly')
+  assert.equal(rt.approvalsView().length, 0)
+  assert.equal(rt.inboxView().items.length, 0)
+
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0, { timeoutMs: 1_000 })
+  assert.ok(Date.now() - startedAt < 500)
+  assert.equal(prompts[0].requestId, `relay:${held.id}`)
 })

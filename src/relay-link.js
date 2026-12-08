@@ -146,6 +146,15 @@ export class RelayLink {
     })
   }
 
+  /** Acknowledges messages delivered outside the active poll loop (e.g. after user approval). */
+  async ack(ids) {
+    const client = this.client
+    if (!client || !this.verified || !Array.isArray(ids) || ids.length === 0) return
+    const valid = ids.filter(id => typeof id === 'string' && id !== '')
+    if (valid.length === 0) return
+    await client.ack(valid)
+  }
+
   /** Connects and keeps polling until `stop()`. */
   start() {
     if (this.running) return

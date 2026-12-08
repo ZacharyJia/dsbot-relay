@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import * as entry from '../plugin.js'
 import { PLUGIN_ID, PROFILE_VERSION, SYSTEM_PROMPT, mountRelay } from '../src/plugin.js'
+import { APPROVAL_TOOL_NAME, INBOX_KIND, approvalCopy, fallbackInboxText } from '../src/streak-guard.js'
 import { INBOUND_MARKER, TOOL_NAMES } from '../src/tools.js'
 import { BOTS, ENV, LISTINGS, fakeHost, homeFor } from './fake-host.js'
 import { startFakeRelay, TEST_ADMIN_TOKEN } from './fake-relay.js'
@@ -125,7 +126,7 @@ test('a host that starts only showing the team lets go of the relay, and rejoins
   assert.equal(relay.pending(instance.id).length, 1)
   setReadOnly(undefined)
   await waitFor(() => prompts.length === 1)
-  assert.equal(relay.pending(instance.id).length, 0)
+  await waitFor(() => relay.pending(instance.id).length === 0)
 })
 
 test('the instance token rests in a file only this user can read, and the admin token rests nowhere', async (t) => {
@@ -440,4 +441,302 @@ test('maxRemoteStreak 0 switches the anti-loop guard off', async (t) => {
   relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'still working?' })
   await waitFor(() => prompts.length === 1, { label: 'the message was held although the guard is off' })
   assert.match(prompts[0].content[0].text, /still working\?$/)
+})
+
+// ---- maxRemoteStreak approval prompt and Inbox fallback -------------------------------------
+
+test('hitting maxRemoteStreak dispatches one approval without blocking other Bots', async (t) => {
+  const { relay, instance, prompts, approvals, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 60_000 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const from = { instanceId: 'office', instanceName: 'Office Mac', botId: 'writer', botName: 'Writer' }
+  relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third turn', from })
+  await waitFor(() => approvals.length === 1, { label: 'approval was not dispatched' })
+  relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'fourth turn', from })
+  // Another Bot on the same instance must still receive messages while Scout waits for approval.
+  relay.offer({ toInstanceId: instance.id, toBotId: 'chief', text: 'for chief', from })
+  await waitFor(() => prompts.length === 1, { label: 'chief was blocked by scout approval' })
+  assert.equal(prompts[0].sessionId, 'chief')
+
+  assert.equal(approvals.length, 1)
+  const { request } = approvals[0]
+  assert.equal(request.toolName, APPROVAL_TOOL_NAME)
+  assert.deepEqual(request.agent, { id: 's-scout', session: { id: 's-scout' } })
+  assert.match(request.reason, /^"Scout" paused after 2 remote messages in a row \(latest from Writer on "Office Mac"\)\./)
+  assert.equal(request.displayReason.en, request.reason)
+  assert.match(request.displayReason.zh, /^“Scout”已连续收到 2 条远程消息（最新来自“Office Mac”的 Writer）。/)
+  assert.ok(request.reason.length <= 500)
+  assert.ok(request.displayReason.zh.length <= 500)
+  // Both messages for Scout stay unacknowledged on the relay.
+  assert.equal(relay.pending(instance.id).length, 2)
+})
+
+test('allowing once delivers held messages immediately without waiting for the relay lease', async (t) => {
+  const { relay, instance, prompts, approvals, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 60_000 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+  await waitFor(() => approvals.length === 1)
+  assert.equal(prompts.length, 0)
+  assert.equal(relay.count('POST', '/v1/ack'), 0)
+
+  const startedAt = Date.now()
+  approvals[0].resolve('allowed-once')
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0, { timeoutMs: 1_000 })
+  assert.ok(Date.now() - startedAt < 500, 'delivery waited for the relay lease instead of flushing immediately')
+  assert.equal(prompts[0].requestId, `relay:${m3.id}`)
+  assert.equal(relay.count('POST', '/v1/ack'), 1)
+
+  // The streak was reset, so the next remote message goes straight through.
+  const m4 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'fourth' })
+  await waitFor(() => prompts.length === 2)
+  assert.equal(prompts[1].requestId, `relay:${m4.id}`)
+  assert.equal(approvals.length, 1)
+})
+
+test('allowing once caps immediate delivery at one fresh maxRemoteStreak budget', async (t) => {
+  const { relay, instance, prompts, approvals, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 60_000 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+  const m4 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'fourth' })
+  const m5 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'fifth' })
+  await waitFor(() => approvals.length === 1)
+  // Give the poll loop a moment to hold all three messages in memory.
+  await delay(80)
+
+  approvals[0].resolve('allowed-once')
+  await waitFor(() => prompts.length === 2 && relay.pending(instance.id).length === 1)
+  await delay(80)
+  assert.equal(prompts.length, 2)
+  assert.deepEqual(prompts.map(item => item.requestId), [`relay:${m3.id}`, `relay:${m4.id}`])
+  assert.deepEqual(relay.pending(instance.id).map(item => item.id), [m5.id])
+})
+
+test('rejecting keeps the Bot paused without reopening cards until the user writes in its chat', async (t) => {
+  const { relay, instance, prompts, approvals, inboxItems, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 40 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+  await waitFor(() => approvals.length === 1)
+  approvals[0].resolve('rejected')
+
+  // Subsequent lease re-offers and new messages stay parked without re-popping approvals or Inbox items.
+  const m4 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'fourth' })
+  await delay(180)
+  assert.equal(approvals.length, 1)
+  assert.equal(inboxItems().length, 0)
+  assert.equal(prompts.length, 0)
+  assert.equal(relay.pending(instance.id).length, 2)
+
+  // Once the user speaks, both messages are delivered and acknowledged.
+  userMessage('s-scout', 'user takes over')
+  await waitFor(() => prompts.length === 2 && relay.pending(instance.id).length === 0)
+  assert.deepEqual(prompts.map(item => item.requestId), [`relay:${m3.id}`, `relay:${m4.id}`])
+})
+
+test('external cancellation keeps the Bot paused without re-popping in a loop', async (t) => {
+  const { relay, instance, prompts, approvals, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 40 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+  await waitFor(() => approvals.length === 1)
+  approvals[0].resolve('cancelled')
+  await delay(180)
+  assert.equal(approvals.length, 1)
+  assert.equal(prompts.length, 0)
+
+  userMessage('s-scout', 'continue now')
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0)
+  assert.equal(prompts[0].requestId, `relay:${m3.id}`)
+})
+
+test('writing in the Bot chat while the approval card is open aborts it and delivers held messages immediately', async (t) => {
+  const { relay, instance, prompts, approvals, userMessage, dispose } = await mounted(t, {
+    hostOptions: { approval: 'manual' },
+    relayOptions: { leaseMs: 60_000 },
+    settings: { config: { maxRemoteStreak: 2 } },
+  })
+  t.after(dispose)
+  userMessage('s-scout', 'relay:1')
+  userMessage('s-scout', 'relay:2')
+
+  const m3 = relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+  await waitFor(() => approvals.length === 1)
+  assert.equal(approvals[0].request.signal.aborted, false)
+
+  const startedAt = Date.now()
+  userMessage('s-scout', 'user message')
+  assert.equal(approvals[0].request.signal.aborted, true)
+  await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0, { timeoutMs: 1_000 })
+  assert.ok(Date.now() - startedAt < 500)
+  assert.equal(prompts[0].requestId, `relay:${m3.id}`)
+})
+
+test('hosts without approval handling fall back to an Inbox item that clears when the user writes', async (t) => {
+  for (const mode of ['no-waterfall', 'unavailable', 'throws']) {
+    const approval = mode === 'no-waterfall' ? undefined : mode === 'unavailable' ? 'unavailable' : () => { throw new Error('broken') }
+    const fake = await mounted(t, {
+      hostOptions: { approval },
+      relayOptions: { leaseMs: 60_000 },
+      settings: { config: { maxRemoteStreak: 2 } },
+    })
+    const { relay, instance, prompts, userMessage, inboxItems, inboxChanges, dispose } = fake
+    userMessage('s-scout', 'relay:1')
+    userMessage('s-scout', 'relay:2')
+
+    const before = inboxChanges()
+    const m3 = relay.offer({
+      toInstanceId: instance.id,
+      toBotId: 'scout',
+      text: 'third',
+      from: { instanceId: 'office', instanceName: 'Office', botId: 'writer', botName: 'Writer' },
+    })
+    await waitFor(() => inboxItems().length === 1, { label: `fallback inbox item missing (${mode})` })
+    assert.ok(inboxChanges() > before)
+    const [item] = inboxItems()
+    assert.equal(item.kind, INBOX_KIND)
+    assert.equal(item.group, 'decide')
+    assert.equal(item.ref, 'scout')
+    assert.equal(item.botId, 'scout')
+    assert.equal(item.sessionId, 's-scout')
+    assert.match(item.text, /^"Scout" paused after 2 remote messages \(latest from Writer on "Office"\)\. Write a message in its chat to continue\.$/)
+
+    const beforeClear = inboxChanges()
+    userMessage('s-scout', 'user reply')
+    assert.equal(inboxItems().length, 0)
+    assert.ok(inboxChanges() > beforeClear)
+    await waitFor(() => prompts.length === 1 && relay.pending(instance.id).length === 0)
+    assert.equal(prompts[0].requestId, `relay:${m3.id}`)
+    await dispose()
+  }
+})
+
+test('deleting a Bot, rolling over its chat part, going readOnly, or disposing cleans up parked approvals and Inbox items', async (t) => {
+  // 1. Part rollover aborts the old session's card and opens one on the new session; deleting the Bot aborts it.
+  {
+    const { relay, instance, approvals, saved, userMessage, rolloverBot, deleteBot, dispose } = await mounted(t, {
+      hostOptions: { approval: 'manual' },
+      relayOptions: { leaseMs: 60_000 },
+      settings: { config: { maxRemoteStreak: 2 } },
+    })
+    userMessage('s-scout', 'relay:1')
+    userMessage('s-scout', 'relay:2')
+    relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+    await waitFor(() => approvals.length === 1)
+    assert.equal(approvals[0].request.agent.id, 's-scout')
+
+    rolloverBot('scout', 's-scout-part-2')
+    for (const listener of saved) listener()
+    await waitFor(() => approvals.length === 2)
+    assert.equal(approvals[0].request.signal.aborted, true)
+    assert.equal(approvals[1].request.agent.id, 's-scout-part-2')
+    assert.equal(approvals[1].request.signal.aborted, false)
+
+    deleteBot('scout')
+    for (const listener of saved) listener()
+    assert.equal(approvals[1].request.signal.aborted, true)
+    await dispose()
+  }
+
+  // 2. Switching to readOnly withdraws pending approvals and fallback Inbox items.
+  {
+    const { relay, instance, approvals, setReadOnly, userMessage, dispose } = await mounted(t, {
+      hostOptions: { approval: 'manual' },
+      relayOptions: { leaseMs: 60_000 },
+      settings: { config: { maxRemoteStreak: 2 } },
+    })
+    userMessage('s-scout', 'relay:1')
+    userMessage('s-scout', 'relay:2')
+    relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+    await waitFor(() => approvals.length === 1)
+    setReadOnly('The Bot team is open in another dsh.')
+    await waitFor(() => approvals[0].request.signal.aborted === true, { label: 'readOnly did not abort pending approval' })
+    await dispose()
+  }
+  {
+    const { relay, instance, inboxItems, setReadOnly, userMessage, dispose } = await mounted(t, {
+      hostOptions: { approval: 'unavailable' },
+      relayOptions: { leaseMs: 60_000 },
+      settings: { config: { maxRemoteStreak: 2 } },
+    })
+    userMessage('s-scout', 'relay:1')
+    userMessage('s-scout', 'relay:2')
+    relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+    await waitFor(() => inboxItems().length === 1)
+    setReadOnly('The Bot team is open in another dsh.')
+    await waitFor(() => inboxItems().length === 0, { label: 'readOnly did not clear fallback inbox item' })
+    await dispose()
+  }
+
+  // 3. Disposing aborts open approvals and unregisters the Inbox source.
+  {
+    const { relay, instance, approvals, inboxSources, userMessage, dispose } = await mounted(t, {
+      hostOptions: { approval: 'manual' },
+      relayOptions: { leaseMs: 60_000 },
+      settings: { config: { maxRemoteStreak: 2 } },
+    })
+    assert.equal(inboxSources.size, 1)
+    userMessage('s-scout', 'relay:1')
+    userMessage('s-scout', 'relay:2')
+    relay.offer({ toInstanceId: instance.id, toBotId: 'scout', text: 'third' })
+    await waitFor(() => approvals.length === 1)
+    await dispose()
+    assert.equal(approvals[0].request.signal.aborted, true)
+    assert.equal(inboxSources.size, 0)
+  }
+})
+
+test('approval and fallback copy strips newlines and stays within host length caps', () => {
+  const long = `${'A'.repeat(200)}\n${'B'.repeat(200)}\r\t${'C'.repeat(200)}`
+  const { reason, reasonZh } = approvalCopy({
+    botName: long,
+    limit: 12,
+    latestFrom: { botName: long, instanceName: long },
+  })
+  assert.doesNotMatch(reason, /[\r\n\t]/)
+  assert.doesNotMatch(reasonZh, /[\r\n\t]/)
+  assert.ok(reason.length <= 500)
+  assert.ok(reasonZh.length <= 500)
+  assert.match(reason, /Allow once to continue for up to 12 more, or Reject to keep paused\.$/)
+  assert.match(reasonZh, /点击“允许一次”继续接收最多 12 条，或点击“拒绝”保持暂停。$/)
+
+  const inbox = fallbackInboxText({
+    botName: long,
+    limit: 12,
+    latestFrom: { botName: long, instanceName: long },
+  })
+  assert.doesNotMatch(inbox, /[\r\n\t]/)
+  assert.ok(inbox.length <= 300)
+  assert.match(inbox, /Write a message in its chat to continue\.$/)
 })

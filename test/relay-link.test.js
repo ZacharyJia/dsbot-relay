@@ -409,3 +409,20 @@ test('a message carries files through the relay in the wire shape', async (t) =>
   assert.equal('attachments' in relay.pending('office')[1], false)
   await stop(link)
 })
+
+test('ack confirms messages delivered outside the active poll loop', async (t) => {
+  const seen = []
+  const { relay, link } = await running(t, {}, { onInbound: (message) => { seen.push(message); return false } })
+  const offered = relay.offer({ toInstanceId: link.instanceId, toBotId: 'b1', text: 'held for approval' })
+  await waitFor(() => seen.length === 1)
+  assert.equal(relay.pending(link.instanceId).length, 1)
+  await link.ack([])
+  assert.equal(relay.count('POST', '/v1/ack'), 0)
+  await link.ack([offered.id])
+  assert.equal(relay.count('POST', '/v1/ack'), 1)
+  assert.equal(relay.pending(link.instanceId).length, 0)
+  await stop(link)
+  // After stopping, ack is a safe no-op.
+  await link.ack(['ignored'])
+  assert.equal(relay.count('POST', '/v1/ack'), 1)
+})

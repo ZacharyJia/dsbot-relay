@@ -28,14 +28,19 @@ export function homeFor(t) {
 /**
  * `api` adds the channel the standalone app serves its API on, which the settings page's
  * route goes through; `register` may be replaced to make that channel misbehave.
+ * `approval` adds `ctx.waterfall` for `approval/request` ('manual' for deferred settlement,
+ * a string outcome, or a handler function).
  */
-export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, folder } = {}) {
+export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, folder, approval } = {}) {
   const tools = new Map()
   const disposers = []
   const saved = new Set()
   const listeners = new Map()
   const prompts = []
   const warnings = []
+  const inboxSources = new Set()
+  const approvals = []
+  let inboxChanges = 0
   let reason = readOnly
   let closed = false
   const rt = {
@@ -44,12 +49,18 @@ export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, f
     warn: (template, ...args) => warnings.push(format(template, ...args)),
     readOnly: () => reason,
     botOf: id => rt.state.bots[id],
+    chatOf: id => rt.state.bots[id]?.sessionId ?? id,
     selfOf: sessionId => Object.values(rt.state.bots).find(bot => bot.sessionId === sessionId)?.id,
     chatOwners: new Map(),
     statusOf: () => 'idle',
     // The folder a Bot works in; files it sends with a message are resolved against it.
     sessionFolder: () => folder,
     onSaved: (listener) => { saved.add(listener); return () => saved.delete(listener) },
+    addInboxSource: (source) => {
+      inboxSources.add(source)
+      return () => { inboxSources.delete(source) }
+    },
+    inboxChanged: () => { inboxChanges += 1 },
     sendUser: async (request) => {
       if (closed) throw new Error('that chat cannot be written to')
       prompts.push(request)
@@ -59,6 +70,37 @@ export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, f
   const own = () => { rt.chatOwners = new Map(Object.values(rt.state.bots).map(bot => [bot.sessionId, bot.id])) }
   own()
   const routes = new Map()
+  const waterfall = approval === undefined ? undefined : async (event, request, fallback) => {
+    if (event !== 'approval/request') return fallback?.()
+    if (approval === 'manual') {
+      return new Promise((resolve) => {
+        let settled = false
+        const settle = (outcome) => {
+          if (settled) return
+          settled = true
+          record.settled = true
+          record.outcome = outcome
+          resolve(outcome)
+        }
+        const record = { request, resolve: settle, settled: false, outcome: undefined }
+        approvals.push(record)
+        if (request.signal?.aborted) {
+          settle('cancelled')
+          return
+        }
+        request.signal?.addEventListener('abort', () => settle('cancelled'), { once: true })
+      })
+    }
+    const record = { request, settled: true, outcome: undefined }
+    approvals.push(record)
+    if (typeof approval === 'function') {
+      const outcome = await approval(request, fallback)
+      record.outcome = outcome
+      return outcome
+    }
+    record.outcome = approval
+    return approval
+  }
   const host = {
     rt,
     ctx: {
@@ -67,6 +109,7 @@ export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, f
         listeners.set(name, [...(listeners.get(name) ?? []), listener])
         return () => listeners.set(name, (listeners.get(name) ?? []).filter(item => item !== listener))
       },
+      ...(waterfall !== undefined ? { waterfall } : {}),
       // As the connection service does: one route per path, taken back by the disposer it returns.
       ...(api ? { connection: { fetch: {
         register: register ?? ((route) => {
@@ -84,10 +127,14 @@ export function fakeHost(home, { bots = BOTS, readOnly, api = false, register, f
     pluginDataDir: () => join(home, 'plugin-data', PLUGIN_ID),
   }
   return {
-    host, rt, tools, saved, listeners, prompts, warnings, routes,
+    host, rt, tools, saved, listeners, prompts, warnings, routes, approvals, inboxSources,
+    inboxChanges: () => inboxChanges,
+    inboxItems: () => [...inboxSources].flatMap(source => source()),
     setReadOnly: (value) => { reason = value },
     closeChats: () => { closed = true },
     addBot: (bot) => { rt.state.bots[bot.id] = bot; own() },
+    deleteBot: (id) => { delete rt.state.bots[id]; own() },
+    rolloverBot: (id, sessionId) => { if (rt.state.bots[id]) { rt.state.bots[id].sessionId = sessionId; own() } },
     // What DSH tells the host once a prompt was taken: a user/message on the session it went to.
     userMessage: (sessionId, rpcId) => {
       for (const listener of listeners.get('session/event') ?? []) listener({ id: sessionId }, { type: 'user/message', data: { source: { kind: 'user', rpcId } } })
