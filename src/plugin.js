@@ -132,8 +132,8 @@ export function mountRelay(host, { config: pluginConfig = {}, env = process.env,
     // This host only shows the team right now. The message is left for the host that may act, and the relay offers it again.
     if (!mayRun()) return false
     // Two Bots on two instances can keep each other going without end: each answer is a turn
-    // that may send another. botion reached the same conclusion (D9/D28) — a hard stop is more
-    // reliable than asking nicely — and 0 turns the guard off for a team meant to run alone.
+    // that may send another, and a hard stop is more reliable than asking nicely in a prompt.
+    // 0 turns the guard off, for a team meant to run alone.
     const maxRemoteStreak = controller.config.maxRemoteStreak
     if (maxRemoteStreak > 0 && (streak.get(bot.id) ?? 0) >= maxRemoteStreak) {
       if (!parked.has(bot.id)) {

@@ -17,7 +17,7 @@ export class AttachmentRefused extends Error {
   }
 }
 
-/** By extension, as botion does; an unknown one is a plain byte stream. */
+/** By extension; an unknown one is a plain byte stream. */
 const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',

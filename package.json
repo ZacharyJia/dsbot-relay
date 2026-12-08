@@ -44,7 +44,9 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "test:integration": "node --test test/ds-bot-runtime.test.js"
+    "test:integration": "node --test test/ds-bot-runtime.test.js",
+    "test:relay": "node --test test/relay-server.test.js",
+    "relay": "node relay/bin.js"
   },
   "repository": {
     "type": "git",

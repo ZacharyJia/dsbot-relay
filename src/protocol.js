@@ -1,4 +1,4 @@
-// The wire contract with the relay: the protocol of the botion relay (version 1).
+// The wire contract with the relay, version 1: what this plugin sends, and what comes back.
 //
 // An instance joins with the admin token once and gets a token of its own. It then keeps one
 // long poll open, and the relay answers as soon as something arrives for it. Listings of Bots
@@ -29,7 +29,7 @@ export const RELAY_MAX_MESSAGE_CHARS = 32_000
 /** The most Bots one instance may publish. */
 export const RELAY_MAX_BOTS_PER_INSTANCE = 100
 
-/** How many files one message may carry, and how large they may be (the botion relay's caps, D36). */
+/** How many files one message may carry, and how large they may be. */
 export const RELAY_MAX_ATTACHMENTS = 4
 export const RELAY_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 export const RELAY_MAX_ATTACHMENTS_TOTAL_BYTES = 32 * 1024 * 1024
@@ -94,7 +94,7 @@ export function normalizeDirectory(response) {
   }))
 }
 
-/** Standard base64, as the relay and botion write it: no data-URL prefix, no whitespace. */
+/** Standard base64, as the relay writes it: no data-URL prefix, no whitespace. */
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
 /** The longest base64 text one attachment of the largest size can be. */
 const LONGEST_BASE64 = Math.ceil(RELAY_MAX_ATTACHMENT_BYTES / 3) * 4

@@ -1,6 +1,6 @@
-// The relay settings page, as the standalone DS Bot app shows it under Settings. It follows
-// Botion's 设置 → 中继服务器: a connection card that says how things stand and takes the relay's
-// address and admin token, and, once connected, the relay's roster for cleaning up instances.
+// The relay settings page, as the standalone DS Bot app shows it under Settings: a connection
+// card that says how things stand and takes the relay's address and admin token, and, once
+// connected, the relay's roster for cleaning up instances.
 //
 // Only the hooks the app hands a UI plugin are used, and nothing is imported from the app:
 // `React` and the back end's `api` are passed in, as index.js has them.

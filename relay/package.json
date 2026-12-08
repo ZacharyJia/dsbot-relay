@@ -1,0 +1,23 @@
+{
+  "name": "dsbot-relay-server",
+  "version": "0.2.0",
+  "private": true,
+  "description": "The relay DS Bot instances register with: a roster of Bots and a queue of messages between them",
+  "type": "module",
+  "bin": {
+    "dsbot-relay-server": "./bin.js"
+  },
+  "main": "./server.js",
+  "exports": {
+    ".": "./server.js",
+    "./store": "./store.js",
+    "./protocol": "./protocol.js"
+  },
+  "scripts": {
+    "start": "node bin.js",
+    "test": "node --test ../test/relay-server.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
