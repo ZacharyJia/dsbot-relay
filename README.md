@@ -114,7 +114,7 @@ RELAY_ADMIN_TOKEN='至少 16 个字符' node relay/bin.js
 | `POST` / `DELETE` | `/v1/me/pause`、`/v1/me` | 下线 / 注销 |
 | `GET` / `DELETE` | `/v1/admin/instances`、`/v1/admin/instances/:id` | 管理员看全部实例 / 删掉一个（admin token） |
 
-在目录里，本插件上报的实例版本形如 `dsbot-relay/0.2.0`。
+在目录里，本插件上报的实例版本形如 `dsbot-relay/0.3.0`。
 
 消息可以带 `attachments`：`[{ name, mimeType, size, data }]`，`data` 是标准 base64，最多 4 个、单个 ≤ 8 MB、合计 ≤ 32 MB。不认识的字段会被旧实现忽略，文件于是静默降级为纯文本，文字照常到达。
 

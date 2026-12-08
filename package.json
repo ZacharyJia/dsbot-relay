@@ -1,6 +1,6 @@
 {
   "name": "dsbot-relay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "DS Bot plugin: publish the Bots of one DS Bot instance to a relay and message the Bots of other instances",
   "type": "module",
   "main": "plugin.js",
